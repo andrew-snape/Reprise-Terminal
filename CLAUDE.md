@@ -233,7 +233,7 @@ Sources/reprise/
 ## Vendored RivuletCore
 
 `Sources/reprise/RivuletCore` is a straight copy of `RivuletCore/` from Reprise-Mac at commit
-`62a16f52` (version 0.80). Leave it unedited so it can be re-synced:
+`4f51d79f` (after version 0.81). Leave it unedited so it can be re-synced:
 
 ```sh
 rsync -a --delete ~/Developer/Reprise-Mac/RivuletCore/ Sources/reprise/RivuletCore/
