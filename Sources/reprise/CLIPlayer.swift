@@ -440,21 +440,24 @@ final class CLIPlayer {
         cacheName(track).map(cache.contains) ?? false
     }
 
-    /// Keeps the next two direct-play tracks downloading into the cache, one
-    /// read at a time beside AVPlayer's, on the same Plex session (a second
-    /// session id could make Plex end the one AVPlayer is reading). When the queued follow-on lands before
-    /// it starts, it is swapped for the file. Never on relay or a metered network.
+    /// Keeps the next two direct-play tracks downloading into the cache, one at a
+    /// time and never beside AVPlayer's own reads: Plex ends a file transfer when
+    /// the same account starts another, whatever the session id (remote
+    /// connection, Dec 2026), and AVPlayer waits about 29 s to retry. So nothing is
+    /// fetched while AVPlayer still reads a streamed item, and the follow-on is
+    /// queued from its file once it lands (`topUp`). Never on relay or a metered network.
     private func readAhead() {
         guard restoredAt == nil, let index else {
             prefetchRestored()
             return
         }
+        let busy = download != nil || entries.contains { !$0.isLocal && !Self.fullyLoaded($0.item) }
         var keep: Set<String> = []
         var wanted: Set<String> = []
         for i in index..<min(index + 3, tracks.count) {
             guard let name = cacheName(tracks[i]) else { continue }
             keep.insert(name)
-            guard i > index, !connection.isRelay, !metered, !cache.contains(name),
+            guard !busy, i > index, !connection.isRelay, !metered, !cache.contains(name),
                   let url = directURL(for: tracks[i], session: sessionID) else { continue }
             wanted.insert(name)
             // One download at a time: the nearer track first.
@@ -463,15 +466,21 @@ final class CLIPlayer {
         if let d = download, let name = cacheName(tracks[d.index]) { wanted.insert(name) }
         cache.protected = keep
         cache.cancel(except: wanted)
+        topUp()
+    }
 
-        // The follow-on is queued streaming; with its file here, play that instead.
-        if let playing = followed, playing.item === player.currentItem,
-           let queued = entries.first(where: { $0.index == index + 1 }), !queued.isLocal,
-           let name = cacheName(tracks[queued.index]), cache.contains(name),
-           duration - time > 10 {
-            dropQueued()
-            topUp()
-        }
+    /// AVPlayer holds the whole of the item: it reads nothing more from the server.
+    private static func fullyLoaded(_ item: AVPlayerItem) -> Bool {
+        let length = item.duration.seconds
+        guard length.isFinite, length > 0 else { return false }
+        let end = item.loadedTimeRanges.map { $0.timeRangeValue.end.seconds }.max() ?? 0
+        return end >= length - 0.5
+    }
+
+    /// Read-ahead will bring this track as a file.
+    private func willCache(_ track: PlexMetadata) -> Bool {
+        guard !connection.isRelay, !metered, let name = cacheName(track) else { return false }
+        return !cache.contains(name)
     }
 
     /// A restored queue's track, downloaded while paused so Space starts at once.
@@ -551,6 +560,8 @@ final class CLIPlayer {
         for entry in entries.prefix(2) { Task { await stopTranscode(entry) } }
         download?.task.cancel()
         download = nil
+        // AVPlayer is about to read the new track: no download may run beside it.
+        cache.cancel(except: [])
         waitingSince = nil
         player.removeAllItems()
         entries = []
@@ -579,6 +590,9 @@ final class CLIPlayer {
         guard restoredAt == nil, let current = followed, current.item === player.currentItem,
               !entries.contains(where: { $0.index > current.index }) else { return }
         for i in (current.index + 1)..<max(current.index + 1, tracks.count) {
+            // Streaming it now would be a second transfer beside the download that
+            // brings its file; only near the end is it streamed, to stay gapless.
+            if willCache(tracks[i]), duration - time > 15 { return }
             guard let (url, transcode) = source(for: tracks[i]) else { continue }
             let item = makeItem(url)
             entries.append(Entry(item: item, index: i, transcode: transcode, file: url.isFileURL ? url : nil))
@@ -627,7 +641,8 @@ final class CLIPlayer {
 
     private func makeItem(_ url: URL) -> AVPlayerItem {
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 30
+        // A streamed item is read whole and quickly, so read-ahead can start after it.
+        item.preferredForwardBufferDuration = url.isFileURL ? 30 : 3600
         return item
     }
 
