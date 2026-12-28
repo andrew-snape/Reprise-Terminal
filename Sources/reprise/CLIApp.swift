@@ -36,6 +36,8 @@ final class CLIApp {
         var filter = ""
         /// What `a` does on a results page: how the request was read.
         var action: AskAction = .play
+        /// The request said "next": what is picked goes after the playing track.
+        var next = false
 
         /// Indices into `rows` that match the filter.
         var visible: [Int] {
@@ -88,6 +90,11 @@ final class CLIApp {
     private var nextAlbum = true
     /// The track the next-album check last ran for: it runs once per track.
     private var nextAlbumChecked: String?
+    /// More radio is being fetched, and not before this when the last try found none.
+    private var refilling = false
+    private var refillAfter = Date.distantPast
+    /// Waiting to see whether a held ESC is the Escape key or the start of a sequence.
+    private var escapeWait: DispatchWorkItem?
 
     /// The player owns the connection, so a reconnect changes it in one place.
     private var connection: CLIConnection { player.connection }
@@ -118,7 +125,7 @@ final class CLIApp {
         let input = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
         input.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
-                var buffer = [UInt8](repeating: 0, count: 64)
+                var buffer = [UInt8](repeating: 0, count: 4096)
                 let n = read(STDIN_FILENO, &buffer, buffer.count)
                 guard n > 0 else {
                     // The terminal went away (window closed): quit properly, don't spin on EOF.
@@ -126,6 +133,7 @@ final class CLIApp {
                     return
                 }
                 for key in TTY.decode(Array(buffer[0..<n])) { self?.handle(key) }
+                self?.settleEscape()
                 self?.draw()
             }
         }
@@ -139,6 +147,7 @@ final class CLIApp {
                 guard let self else { return }
                 if let message = self.player.tick() { self.flash(message) }
                 self.queueNextAlbum()
+                self.refillRadio()
                 if self.player.needsReconnect, Date().timeIntervalSince(self.lastReconnect) > 10 { self.reconnect() }
                 self.artwork.want(self.player.current, connection: self.connection)
                 self.nowPlaying?.update()
@@ -176,11 +185,26 @@ final class CLIApp {
         await loadLibraries()
     }
 
+    /// An ESC (or part of a sequence) ended the read: 50 ms without the rest settles it.
+    private func settleEscape() {
+        escapeWait?.cancel()
+        escapeWait = nil
+        guard TTY.isHolding else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                for key in TTY.flushHeld() { self?.handle(key) }
+                self?.draw()
+            }
+        }
+        escapeWait = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
     /// The queue from last time, paused where it stopped.
     private func resumeQueue() {
         Task {
             guard let saved = await CLIPlayer.savedQueue(connection: connection), player.current == nil else { return }
-            player.restore(saved.tracks, index: saved.index, at: saved.time)
+            player.restore(saved.tracks, index: saved.index, at: saved.time, radio: saved.radio)
             flash("Picked up where you left off. Space plays.")
         }
     }
@@ -466,11 +490,13 @@ final class CLIApp {
         let result = try await CLIAsk.run(text, session: session, connection: connection, section: library.key,
                                           playing: player.current)
         if !result.tracks.isEmpty {
-            act(on: result.tracks, action: result.action, label: result.label)
+            act(on: result.tracks, action: result.action, label: result.label,
+                next: CLIAsk.saysNext(text, action: result.action))
             return true
         } else if !result.choices.isEmpty {
             var page = Page(kind: .results, title: result.label, rows: result.choices.map(resultRow))
             page.action = result.action
+            page.next = CLIAsk.saysNext(text, action: result.action)
             push(page)
         } else {
             flash(result.note ?? "Nothing found for “\(text)”.")
@@ -485,7 +511,13 @@ final class CLIApp {
     }
 
     /// Plays or queues what was found, and says what it was.
-    private func act(on tracks: [PlexMetadata], action: AskAction, label: String) {
+    /// With `next`, it goes after the playing track, unless "next" was part of its name.
+    private func act(on tracks: [PlexMetadata], action: AskAction, label: String, next: Bool = false) {
+        if next, action != .radio, player.current != nil, !CLIAsk.isNamedNext(tracks) {
+            player.enqueue(tracks, next: true)
+            flash("Up next · \(label.replacingOccurrences(of: "Queue · ", with: "")) (\(tracks.count))")
+            return
+        }
         if action == .queue {
             player.enqueue(tracks, next: false)
             flash("Queued · \(label.replacingOccurrences(of: "Queue · ", with: "")) (\(tracks.count))")
@@ -495,10 +527,10 @@ final class CLIApp {
             // Starting with what is playing (radio from it, or its album from the top while
             // the first song plays): it keeps playing, and the rest follows it. Loading it
             // afresh would ask Plex for a file this session is already reading.
-            player.replaceUpcoming(with: Array(tracks.dropFirst()))
+            player.replaceUpcoming(with: Array(tracks.dropFirst()), radio: action == .radio)
             player.play()  // Paused, or a restored queue not loaded yet: it starts, as asked.
         } else {
-            player.play(tracks, from: 0)
+            player.play(tracks, from: 0, radio: action == .radio)
         }
         showNowPlaying()
         flash("▶ \(label)")
@@ -548,13 +580,46 @@ final class CLIApp {
         if player.tracks.isEmpty { stack.removeLast() }
     }
 
+    // MARK: - Endless radio
+
+    /// Keeps a radio going: with fewer than five songs left, 15 more go on the end, like
+    /// the last one queued (Plex's sonic analysis), else at random from the library.
+    private func refillRadio() {
+        guard player.isRadio, !refilling, Date() >= refillAfter, let index = player.index,
+              player.tracks.count - index - 1 < 5, let seed = player.tracks.last, let seedKey = seed.ratingKey else { return }
+        refilling = true
+        let server = connection
+        let section = seed.librarySectionID.map { "\($0)" } ?? library?.key
+        Task {
+            defer { refilling = false }
+            var seen = Set(player.tracks.compactMap(\.ratingKey))
+            func fresh(_ found: [PlexMetadata]) -> [PlexMetadata] {
+                found.filter { $0.ratingKey.map { seen.insert($0).inserted } ?? false }
+            }
+            var more = fresh(((try? await network.getSonicallySimilarTracks(
+                serverURL: server.serverURL, authToken: server.token, ratingKey: seedKey)) ?? []).shuffled())
+            if more.count < 5, let section {
+                more += fresh((try? await network.getRandomTracks(
+                    serverURL: server.serverURL, authToken: server.token, sectionId: section)) ?? [])
+            }
+            // Other music may have been started meanwhile.
+            guard player.isRadio, player.current != nil, player.tracks.last?.ratingKey == seedKey else { return }
+            guard !more.isEmpty else {
+                refillAfter = Date().addingTimeInterval(20)
+                return
+            }
+            player.enqueue(Array(more.prefix(15)), next: false)
+            refreshQueuePage()
+        }
+    }
+
     // MARK: - Next album
 
     /// On the last track of the queue, when the queue holds the whole of that
     /// track's album, the same artist's next album by release date goes on the
     /// end, so it follows gaplessly. Checked once per track.
     private func queueNextAlbum() {
-        guard nextAlbum, let track = player.current, let key = track.ratingKey, nextAlbumChecked != key,
+        guard nextAlbum, !player.isRadio, let track = player.current, let key = track.ratingKey, nextAlbumChecked != key,
               player.index == player.tracks.count - 1,
               let albumKey = track.parentRatingKey, let artistKey = track.grandparentRatingKey else { return }
         nextAlbumChecked = key
@@ -579,7 +644,7 @@ final class CLIApp {
                   let nextKey = albums[at + 1].ratingKey else { return }
             let tracks = await children(nextKey)
             // Still on that last track, with nothing added meanwhile.
-            guard nextAlbum, !tracks.isEmpty, player.current?.ratingKey == key,
+            guard nextAlbum, !player.isRadio, !tracks.isEmpty, player.current?.ratingKey == key,
                   player.index == player.tracks.count - 1 else { return }
             player.enqueue(tracks, next: false)
             refreshQueuePage()
@@ -680,7 +745,7 @@ final class CLIApp {
             player.play(page.rows.compactMap(\.item), from: index)
             showNowPlaying()
         case .queue:
-            player.play(player.tracks, from: index)
+            player.play(player.tracks, from: index, radio: player.isRadio)
             showNowPlaying()
         case .playlists:
             guard let playlist = row.item else { return }
@@ -718,20 +783,22 @@ final class CLIApp {
         if let (page, _, index) = selected, page.kind == .tracks || page.kind == .queue, action != .radio {
             let tracks = page.kind == .queue ? player.tracks : page.rows.compactMap(\.item)
             if action == .shuffle {
-                player.play(tracks.shuffled(), from: 0)
+                player.play(tracks.shuffled(), from: 0, radio: page.kind == .queue && player.isRadio)
             } else {
-                player.play(tracks, from: page.kind == .queue ? index : 0)
+                player.play(tracks, from: page.kind == .queue ? index : 0,
+                            radio: page.kind == .queue && player.isRadio)
             }
             showNowPlaying()
             return
         }
         guard let item = selected?.row.item ?? (action == .radio ? player.current : nil) else { return }
+        let next = selected?.page.kind == .results && selected?.page.next == true && selected?.page.action == action
         load(action == .radio ? "Tuning in…" : "Loading…") { [self] in
             var result = AskResult(label: CLIAsk.label(for: item), action: action)
             result.tracks = try await tracks(for: item, action: action)
             result = try await CLIAsk.finish(result, connection: connection)
             guard !result.tracks.isEmpty else { flash("Nothing to play there."); return }
-            act(on: result.tracks, action: action, label: result.label)
+            act(on: result.tracks, action: action, label: result.label, next: next)
         }
     }
 

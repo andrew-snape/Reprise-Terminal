@@ -25,6 +25,9 @@ final class CLICache {
     private var files: [String: File] = [:]
     /// Downloads under way, by name; the id tells a fetch from a later one of the same name.
     private var fetching: [String: (id: UUID, task: Task<URL?, Never>)] = [:]
+    /// Downloads that failed: how often, and when to try again. A file whose size isn't
+    /// what Plex says would only fail again, so it isn't retried this run (it still streams).
+    private var failures: [String: (count: Int, retryAt: Date)] = [:]
     /// Never evicted: the playing track and the ones read ahead.
     var protected: Set<String> = []
 
@@ -66,6 +69,11 @@ final class CLICache {
     /// The file to play, marked as just used.
     func file(for name: String) -> URL? {
         guard var file = files[name] else { return nil }
+        // The folder may have been cleared while running.
+        guard FileManager.default.fileExists(atPath: file.url.path) else {
+            files[name] = nil
+            return nil
+        }
         file.used = Date()
         files[name] = file
         try? FileManager.default.setAttributes([.modificationDate: file.used], ofItemAtPath: file.url.path)
@@ -78,16 +86,34 @@ final class CLICache {
         try? FileManager.default.removeItem(at: file.url)
     }
 
+    /// False for a while after a failed download, longer each time.
+    func mayFetch(_ name: String) -> Bool {
+        failures[name].map { $0.retryAt <= Date() } ?? true
+    }
+
+    /// A new server address: failures to reach the old one no longer count.
+    func forgetFailures() {
+        failures = failures.filter { $0.value.retryAt == .distantFuture }
+    }
+
     /// Downloads `url` as `name`, once; the task gives the file, or nil.
     func fetch(_ name: String, from url: URL, size: Int?) -> Task<URL?, Never> {
-        if let file = files[name] { return Task { file.url } }
+        if let file = file(for: name) { return Task { file } }
         if let running = fetching[name] { return running.task }
         let id = UUID()
         let destination = Self.folder.appending(path: name)
         let task = Task { [weak self] () -> URL? in
-            let file = await Self.download(url, to: destination, size: size)
+            let result = await Self.download(url, to: destination, size: size)
+            var file: URL?
+            if case .file(let url) = result { file = url }
             guard let self else { return file }
             if self.fetching[name]?.id == id { self.fetching[name] = nil }
+            if file == nil, !Task.isCancelled {
+                let count = (self.failures[name]?.count ?? 0) + 1
+                let wait = min(600, 30 * pow(2, Double(min(count, 10) - 1)))
+                let wrongSize = if case .wrongSize = result { true } else { false }
+                self.failures[name] = (count, wrongSize ? .distantFuture : Date().addingTimeInterval(wait))
+            }
             guard let file, !Task.isCancelled else {
                 if let file { try? FileManager.default.removeItem(at: file) }
                 return nil
@@ -108,6 +134,7 @@ final class CLICache {
     }
 
     private func add(_ file: URL, name: String) {
+        failures[name] = nil
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
         files[name] = File(url: file, size: Int64(size), used: Date())
         evict()
@@ -125,31 +152,36 @@ final class CLICache {
         }
     }
 
+    private enum Download { case file(URL), failed, wrongSize }
+
     /// Downloads beside the destination as `.part`, then renames it: the move from
     /// URLSession's temp folder may copy, and a half-copied file must never be
-    /// found under its real name. Nil on failure or a size other than Plex's.
-    nonisolated private static func download(_ url: URL, to destination: URL, size: Int?) async -> URL? {
+    /// found under its real name.
+    nonisolated private static func download(_ url: URL, to destination: URL, size: Int?) async -> Download {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (temp, response) = try? await PlexCertificateDelegate.session.download(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return .failed }
         let fm = FileManager.default
+        // The folder may have been deleted while running.
+        try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
         let part = destination.appendingPathExtension("part")
         try? fm.removeItem(at: part)
         guard (try? fm.moveItem(at: temp, to: part)) != nil else {
             try? fm.removeItem(at: temp)
-            return nil
+            return .failed
         }
         let got = (try? part.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
         if let size, size > 0, got != size {
             try? fm.removeItem(at: part)
-            return nil
+            return .wrongSize
         }
         try? fm.removeItem(at: destination)
         guard (try? fm.moveItem(at: part, to: destination)) != nil else {
             try? fm.removeItem(at: part)
-            return nil
+            return .failed
         }
-        return destination
+        return .file(destination)
     }
 }

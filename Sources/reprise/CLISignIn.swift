@@ -94,7 +94,7 @@ enum CLISignIn {
 
         let token = server.accessToken ?? config.authToken
         print("Connecting to \(server.name)…")
-        guard let url = await bestConnection(for: server, token: token) else {
+        guard let url = await bestConnection(for: server) else {
             throw CLISignInError.unreachable(server.name)
         }
         return CLIConnection(serverID: server.clientIdentifier, serverName: server.name, serverURL: url,
@@ -107,7 +107,7 @@ enum CLISignIn {
         guard let servers = try? await network.getServers(authToken: connection.accountToken),
               let server = servers.first(where: { $0.clientIdentifier == connection.serverID }) else { return nil }
         let token = server.accessToken ?? connection.accountToken
-        guard let url = await bestConnection(for: server, token: token) else { return nil }
+        guard let url = await bestConnection(for: server) else { return nil }
         return CLIConnection(serverID: server.clientIdentifier, serverName: server.name, serverURL: url,
                              token: token, accountToken: connection.accountToken)
     }
@@ -164,7 +164,7 @@ enum CLISignIn {
     /// Probes every candidate at once and takes the best that answers, in this
     /// order: local plex.direct, remote plex.direct, local plain HTTP, relay.
     /// Raw-IP HTTPS is skipped: AVPlayer would reject its certificate.
-    private static func bestConnection(for server: PlexDevice, token: String) async -> String? {
+    private static func bestConnection(for server: PlexDevice) async -> String? {
         let candidates = (server.connections ?? []).compactMap { c -> (Int, String)? in
             let isDirect = URL(string: c.uri)?.host?.hasSuffix(".plex.direct") == true
             if c.relay { return (3, c.uri) }
@@ -175,9 +175,10 @@ enum CLISignIn {
             }
             return nil
         }
+        let serverID = server.clientIdentifier
         let answered = await withTaskGroup(of: (Int, String)?.self) { group in
             for (rank, uri) in candidates {
-                group.addTask { await answers(uri, token: token) ? (rank, uri) : nil }
+                group.addTask { await answers(uri, as: serverID) ? (rank, uri) : nil }
             }
             var found: [(Int, String)] = []
             for await result in group { if let result { found.append(result) } }
@@ -186,12 +187,14 @@ enum CLISignIn {
         return answered.min { $0.0 < $1.0 }?.1
     }
 
-    nonisolated private static func answers(_ uri: String, token: String) async -> Bool {
+    /// Asks who is there, without the token: any machine can hold a local address on
+    /// someone else's network, so only the server that names itself `serverID` counts.
+    nonisolated private static func answers(_ uri: String, as serverID: String) async -> Bool {
         guard let url = URL(string: uri + "/identity") else { return false }
         var request = URLRequest(url: url, timeoutInterval: 5)
-        request.setValue(token, forHTTPHeaderField: "X-Plex-Token")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (_, response) = try? await PlexCertificateDelegate.session.data(for: request) else { return false }
+        guard let (data, response) = try? await PlexCertificateDelegate.session.data(for: request) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200
+            && PlexAuthManager.machineIdentifier(fromIdentity: data) == serverID
     }
 }

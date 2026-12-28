@@ -77,9 +77,9 @@ reprise --version    show the version
 | ⏎, → or l | Open, or play from this track |
 | ←, esc or h | Back |
 | / | Filter the list as you type (⏎ opens the selection, esc clears) |
-| : | Ask: "play ghosteen", "some mellow 90s rock", "mellow radiohead", "more like this", "queue this album". ↑ ↓ bring back earlier requests |
+| : | Ask: "play ghosteen", "some mellow 90s rock", "mellow radiohead", "more like this", "queue this album", "play ghosteen next". ↑ ↓ bring back earlier requests |
 | a / s | Play / shuffle the selection, or the track list showing |
-| r | Radio: similar music from the selection (or what's playing) |
+| r | Radio: similar music from the selection (or what's playing), topped up as it plays |
 | + / = | Play the selection next / add it to the end of the queue |
 | x | Remove from the queue (on the queue page) |
 | space | Pause or resume |
