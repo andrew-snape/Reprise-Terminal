@@ -75,6 +75,9 @@ final class CLIPlayer {
     /// Bumped by every `load`; a retry scheduled before one is dropped.
     private var generation = 0
 
+    /// The queue is a radio: `CLIApp.refillRadio` keeps adding to its end.
+    private(set) var isRadio = false
+
     /// Loudness levelling (Plex's gain analysis), on unless turned off.
     var levelling = true { didSet { applyVolume() } }
     /// An album played in order keeps its album gain; anything else uses track gain.
@@ -108,7 +111,8 @@ final class CLIPlayer {
 
     // MARK: - Transport
 
-    func play(_ list: [PlexMetadata], from start: Int) {
+    func play(_ list: [PlexMetadata], from start: Int, radio: Bool = false) {
+        isRadio = radio
         tracks = list
         prefersAlbumGain = Set(list.map { $0.parentRatingKey ?? "" }).count == 1
         load(from: start)
@@ -117,7 +121,8 @@ final class CLIPlayer {
     }
 
     /// The queue from last time, paused where it stopped.
-    func restore(_ list: [PlexMetadata], index start: Int, at time: Double) {
+    func restore(_ list: [PlexMetadata], index start: Int, at time: Double, radio: Bool) {
+        isRadio = radio
         load(from: tracks.count)  // Clears anything loaded.
         tracks = list
         prefersAlbumGain = Set(list.map { $0.parentRatingKey ?? "" }).count == 1
@@ -161,6 +166,9 @@ final class CLIPlayer {
         if restoredAt == nil, let playing = followed, playing.item === player.currentItem,
            let upcoming = entries.first(where: { $0.index == index + 1 && $0.item.status != .failed }) {
             player.volume = volume(for: tracks[upcoming.index])
+            // A place still to be sought was the old track's.
+            pendingSeek = nil
+            playAfterSeek = false
             forget(playing)  // Left, not played out: no scrobble.
             player.advanceToNextItem()
             followed = nil   // `tick` takes it from here without counting a play.
@@ -234,6 +242,7 @@ final class CLIPlayer {
         let wasPlaying = needsReconnect || isPlaying
         if needsReconnect { retriedIndex = index }
         connection = new
+        cache.forgetFailures()
         needsReconnect = false
         guard let index else { return }
         let at = time
@@ -275,11 +284,12 @@ final class CLIPlayer {
     /// rest (radio from what is playing). Loading the playing track afresh would
     /// ask Plex for a file this session is already reading. With nothing playing,
     /// the list simply plays.
-    func replaceUpcoming(with list: [PlexMetadata]) {
+    func replaceUpcoming(with list: [PlexMetadata], radio: Bool = false) {
         guard let index else {
-            play(list, from: 0)
+            play(list, from: 0, radio: radio)
             return
         }
+        isRadio = radio
         tracks = Array(tracks[...index]) + list
         prefersAlbumGain = false
         if restoredAt == nil {
@@ -294,17 +304,21 @@ final class CLIPlayer {
         guard tracks.indices.contains(i) else { return }
         if i == index {
             let wasPlaying = isPlaying
-            tracks.remove(at: i)
-            if i < tracks.count {
+            let restored = restoredAt != nil
+            let removed = tracks.remove(at: i)
+            if i < tracks.count, restored {
+                restoredAt = 0  // Still not loaded until play is pressed.
+            } else if i < tracks.count {
                 load(from: i)
                 if wasPlaying { player.play() }
             } else {
-                let left = entries
-                player.removeAllItems()
-                entries = []
-                followed = nil
-                index = nil
-                for entry in left.prefix(1) { Task { await stopTranscode(entry) } }
+                // Nothing follows: the queue is done, and doesn't come back next time.
+                load(from: tracks.count)
+                needsReconnect = false
+                reportedItem = nil
+                isRadio = false
+                if !restored { Task { await report(removed, time: 0, state: "stopped") } }
+                Self.clearState()
             }
         } else {
             if let entry = entries.first(where: { $0.index == i }) {
@@ -324,6 +338,7 @@ final class CLIPlayer {
         if let f = followed?.index, f >= from { followed?.index = f + delta }
         if let i = index, i >= from { index = i + delta }
         if let r = retriedIndex, r >= from { retriedIndex = r + delta }
+        if let r = refusedRetry, r >= from { refusedRetry = r + delta }
         if let d = download, d.index >= from { download = (d.index + delta, d.task) }
     }
 
@@ -335,13 +350,19 @@ final class CLIPlayer {
         var message: String?
         if !needsReconnect, !retrying, let item = player.currentItem, item.status == .failed {
             let entry = entry(for: item)
+            if let entry, entry.isLocal, refusedRetry != entry.index {
+                // A damaged or missing cached file: gone, and the track comes from the server.
+                if let name = cacheName(tracks[entry.index]) { cache.remove(name) }
+                holdAndRetry(entry.index, at: time)
+                return nil
+            }
             let title = entry.map { tracks[$0.index].title ?? "A track" } ?? "A track"
             if let error = item.error, CLISignIn.isNetworkError(error), retriedIndex != entry?.index,
                entry?.isLocal != true {
                 if let entry, refusedRetry != entry.index {
                     // Usually not the network: Plex refuses a file for a moment while an
                     // earlier read of it on this session closes (-1008). One quiet retry.
-                    holdAndRetry(entry.index, at: player.currentTime().seconds)
+                    holdAndRetry(entry.index, at: time)
                     return nil
                 }
                 // Refused twice: the server went away, not the file. Hold here and reconnect.
@@ -360,12 +381,14 @@ final class CLIPlayer {
                     Self.clearState()
                 }
             }
+            pendingSeek = nil
+            playAfterSeek = false
             followed = nil
             index = player.currentItem.flatMap { self.entry(for: $0)?.index }
             message = "\(title) wouldn't play, skipped."
         }
 
-        if let at = pendingSeek, let item = player.currentItem, item.status == .readyToPlay {
+        if let at = pendingSeek, let item = player.currentItem, item === followed?.item, item.status == .readyToPlay {
             pendingSeek = nil
             player.seek(to: CMTime(seconds: at, preferredTimescale: 600))
             if playAfterSeek { player.play() }
@@ -378,11 +401,12 @@ final class CLIPlayer {
                 // AVQueuePlayer skipped a failed item on its own: it didn't play out.
                 // Plex refuses a file for a moment while an earlier read of it on
                 // this session closes, so it gets one retry before it is skipped.
+                // A cached file is deleted first, so the retry comes from the server.
+                if old.isLocal, let name = cacheName(tracks[old.index]) { cache.remove(name) }
                 if refusedRetry != old.index {
-                    holdAndRetry(old.index, at: 0)
+                    holdAndRetry(old.index, at: pendingSeek ?? 0)
                     return message
                 }
-                if old.isLocal, let name = cacheName(tracks[old.index]) { cache.remove(name) }
                 forget(old)
                 refusedRetry = nil
                 message = "\(tracks[old.index].title ?? "A track") wouldn't play, skipped."
@@ -404,6 +428,8 @@ final class CLIPlayer {
             }
             followed = now
             index = now?.index
+            pendingSeek = nil
+            playAfterSeek = false
             if index != retriedIndex { retriedIndex = nil }
             if index != refusedRetry { refusedRetry = nil }
             waitingSince = nil
@@ -457,7 +483,7 @@ final class CLIPlayer {
         for i in index..<min(index + 3, tracks.count) {
             guard let name = cacheName(tracks[i]) else { continue }
             keep.insert(name)
-            guard !busy, i > index, !connection.isRelay, !metered, !cache.contains(name),
+            guard !busy, i > index, !connection.isRelay, !metered, !cache.contains(name), cache.mayFetch(name),
                   let url = directURL(for: tracks[i], session: sessionID) else { continue }
             wanted.insert(name)
             // One download at a time: the nearer track first.
@@ -480,7 +506,7 @@ final class CLIPlayer {
     /// Read-ahead will bring this track as a file.
     private func willCache(_ track: PlexMetadata) -> Bool {
         guard !connection.isRelay, !metered, let name = cacheName(track) else { return false }
-        return !cache.contains(name)
+        return !cache.contains(name) && cache.mayFetch(name)
     }
 
     /// A restored queue's track, downloaded while paused so Space starts at once.
@@ -494,7 +520,7 @@ final class CLIPlayer {
             return
         }
         cache.protected = [name]
-        if !cache.contains(name), let url = directURL(for: tracks[index], session: prefetchSessionID) {
+        if !cache.contains(name), cache.mayFetch(name), let url = directURL(for: tracks[index], session: prefetchSessionID) {
             _ = cache.fetch(name, from: url, size: tracks[index].Media?.first?.Part?.first?.size)
         }
         cache.cancel(except: [name])
@@ -515,14 +541,16 @@ final class CLIPlayer {
         waitingSince = since
         let track = tracks[entry.index]
         guard Date().timeIntervalSince(since) > 1.5, download?.index != entry.index,
-              let name = cacheName(track),
+              let name = cacheName(track), cache.mayFetch(name),
               let url = directURL(for: track, session: sessionID) else { return }
         download?.task.cancel()
         let index = entry.index
         let fetch = cache.fetch(name, from: url, size: track.Media?.first?.Part?.first?.size)
         let task = Task { [weak self] in
-            guard let file = await fetch.value, let self, !Task.isCancelled else { return }
-            self.swapToFile(file, index: index)
+            let file = await fetch.value
+            // The queue may have been edited meanwhile: `download` has the track's place now.
+            guard let self, !Task.isCancelled, let index = self.download?.index else { return }
+            if let file { self.swapToFile(file, index: index) } else { self.download = nil }
         }
         download = (index, task)
     }
@@ -627,7 +655,7 @@ final class CLIPlayer {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.generation == generation, self.retrying,
-                      self.tracks.indices.contains(wanted) else { return }
+                      let wanted = self.index, self.tracks.indices.contains(wanted) else { return }
                 self.load(from: wanted)
                 if seconds.isFinite, seconds > 1 {
                     self.pendingSeek = seconds
@@ -759,6 +787,8 @@ final class CLIPlayer {
         var keys: [String]
         var index: Int
         var time: Double
+        /// Absent in queues saved before 0.1.9.
+        var radio: Bool?
     }
 
     nonisolated private static var stateFile: URL {
@@ -770,7 +800,7 @@ final class CLIPlayer {
         let keys = tracks.compactMap(\.ratingKey)
         guard keys.count == tracks.count else { return }
         let state = SavedQueue(serverID: connection.serverID, keys: keys, index: index,
-                               time: max(0, time.isFinite ? time : 0))
+                               time: max(0, time.isFinite ? time : 0), radio: isRadio)
         guard let data = try? JSONEncoder().encode(state) else { return }
         FileManager.default.createFile(atPath: Self.stateFile.path, contents: data,
                                        attributes: [.posixPermissions: 0o600])
@@ -781,7 +811,8 @@ final class CLIPlayer {
     }
 
     /// The saved queue's tracks for this server, fetched in batches, with where it was.
-    static func savedQueue(connection: CLIConnection) async -> (tracks: [PlexMetadata], index: Int, time: Double)? {
+    static func savedQueue(connection: CLIConnection) async -> (tracks: [PlexMetadata], index: Int, time: Double,
+                                                                 radio: Bool)? {
         guard let data = try? Data(contentsOf: stateFile),
               let state = try? JSONDecoder().decode(SavedQueue.self, from: data),
               state.serverID == connection.serverID, state.keys.indices.contains(state.index) else { return nil }
@@ -805,7 +836,7 @@ final class CLIPlayer {
             tracks.append(track)
         }
         guard !tracks.isEmpty, found[state.keys[state.index]] != nil else { return nil }
-        return (tracks, index, state.time)
+        return (tracks, index, state.time, state.radio ?? false)
     }
 
     // MARK: - Plex reporting

@@ -64,7 +64,8 @@ Sources/reprise/
   printing a fatal error. Every quit goes through `CLIApp.quit`, so Plex hears "stopped" and
   the queue is saved. SIGWINCH redraws.
 - **Connections** (`CLISignIn.bestConnection`): every candidate is probed at once
-  (`/identity`, 5 s) and the best that answers wins: local plex.direct, remote
+  (`/identity`, 5 s, **no token**: the answer must carry the server's own machineIdentifier
+  before the token is sent there) and the best that answers wins: local plex.direct, remote
   plex.direct, local plain HTTP (never loopback or Docker bridge), then relay. Raw-IP HTTPS is
   skipped because AVPlayer here has no certificate trust delegate (the Mac app has
   `MacMusicTrust`). `CLIPlayer` owns the connection. It is probed again (fresh addresses
@@ -189,7 +190,9 @@ Sources/reprise/
   Untested: if AVPlayer asks for a track whose download is still open, Plex may refuse
   it (-1008); the quiet retry covers that. If the
   queued follow-on's file lands with over 10 s of the current track left, it is swapped
-  for the file. A cached file that fails is deleted. The first track of a queue is only
+  for the file. A cached file that fails is deleted and the track retried once from the
+  server. A failed download waits 30 s, doubling to 10 min (`mayFetch`); one whose size isn't
+  Plex's isn't retried that run, and the track streams. The first track of a queue is only
   cached by slow start, except a restored queue's: `prefetchRestored` downloads it while
   paused under a second session id (AVPlayer holds nothing yet, so there is no read for
   Plex to end), and Space plays the file if it landed, else stops the download and streams.
@@ -205,6 +208,13 @@ Sources/reprise/
   `artistAlbums` if the playing album is itself one of those) are sorted by `originallyAvailableAt`,
   then year (undated last), and the one after it is enqueued at the end, so it is gapless.
   Dropped if the track or the queue changed while fetching.
+- **Endless radio** (`CLIApp.refillRadio`, every tick): while `CLIPlayer.isRadio`, fewer than
+  five tracks left adds 15: `/nearest` to the last one queued, topped up with random tracks when
+  it gives under five (a library with no sonic analysis). Any other play turns it off; the saved
+  queue remembers it. The next-album rule is off meanwhile.
+- **Keys cut by a read**: `TTY.decode` holds an unfinished sequence for the next read, and
+  `settleEscape` flushes it after 50 ms, so a lone ESC is Escape. Never treat a trailing ESC
+  as Escape at once: scroll bursts then leak `[` and `A` as commands.
 - **Now Playing screen** (`v`, and opened whenever music is started: a track, `a`, `s`,
   `r` or ask; not queueing, pause or skips): the cover as Matrix-style text, one cell a pixel (a square
   cover is `2 × rows` cells across): half-width katakana (one column each) and digits in
@@ -233,7 +243,7 @@ Sources/reprise/
 ## Vendored RivuletCore
 
 `Sources/reprise/RivuletCore` is a straight copy of `RivuletCore/` from Reprise-Mac at commit
-`d819f15d` (after version 0.81). Leave it unedited so it can be re-synced:
+`e999d8b6` (version 0.85). Leave it unedited so it can be re-synced:
 
 ```sh
 rsync -a --delete ~/Developer/Reprise-Mac/RivuletCore/ Sources/reprise/RivuletCore/

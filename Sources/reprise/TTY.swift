@@ -117,6 +117,23 @@ enum TTY {
     /// An OSC reply (ESC ] … BEL or ESC \\) still arriving.
     private static var osc: [UInt8]?
 
+    /// The start of a key cut off by the end of a read. The rest comes with the next
+    /// one; if it doesn't, `flushHeld` settles it.
+    private static var held: [UInt8] = []
+    static var isHolding: Bool { !held.isEmpty }
+
+    /// Nothing followed the held bytes: a lone ESC was the Escape key; a sequence
+    /// that never finished is dropped.
+    static func flushHeld() -> [Key] {
+        let bytes = held
+        held = []
+        switch bytes {
+        case [0x1B]: return [.escape]
+        case [0x1B, 0x4F]: return [.escape, .char("O")]
+        default: return []
+        }
+    }
+
     /// The finished OSC reply, as a key when it is the background colour.
     private static func oscKey(_ body: [UInt8]) -> Key? {
         // "11;rgb:RRRR/GGGG/BBBB", each channel 1 to 4 hex digits.
@@ -130,10 +147,13 @@ enum TTY {
         return .background(light: 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2] > 0.5)
     }
 
-    /// Decodes one read's worth of bytes into keys. An escape sequence always
-    /// arrives in a single read from a terminal; a lone ESC byte is Escape.
+    /// Decodes one read's worth of bytes into keys. A burst (a trackpad scrolling as
+    /// arrow keys) can be cut anywhere, so an unfinished sequence at the end is held:
+    /// after a moment with nothing more, call `flushHeld`, which makes a lone ESC Escape.
     /// A bracketed paste (ESC [ 200 ~ … ESC [ 201 ~) becomes one `.paste`.
-    static func decode(_ bytes: [UInt8]) -> [Key] {
+    static func decode(_ read: [UInt8]) -> [Key] {
+        let bytes = held + read
+        held = []
         var keys: [Key] = []
         var i = 0
         while i < bytes.count {
@@ -181,6 +201,10 @@ enum TTY {
             }
             let b = bytes[i]
             if b == 0x1B {
+                if i + 1 == bytes.count || (i + 2 == bytes.count && bytes[i + 1] == 0x4F) {
+                    held = Array(bytes[i...])
+                    break
+                }
                 if i + 1 < bytes.count, bytes[i + 1] == 0x5B {
                     // CSI: parameters 0x30–0x3F, intermediates 0x20–0x2F, then a final
                     // byte 0x40–0x7E. Modifiers (ESC [ 1 ; 2 A) are read and dropped.
@@ -188,8 +212,12 @@ enum TTY {
                     while j < bytes.count, (0x30...0x3F).contains(bytes[j]) { j += 1 }
                     let params = String(decoding: bytes[(i + 2)..<j], as: UTF8.self)
                     while j < bytes.count, (0x20...0x2F).contains(bytes[j]) { j += 1 }
-                    // An unfinished sequence ends the read.
-                    guard j < bytes.count, (0x40...0x7E).contains(bytes[j]) else { break }
+                    // Unfinished: the rest comes with the next read.
+                    guard j < bytes.count else {
+                        held = Array(bytes[i...])
+                        break
+                    }
+                    guard (0x40...0x7E).contains(bytes[j]) else { break }
                     let first = params.split(separator: ";").first.map(String.init) ?? ""
                     if bytes[j] == 0x7E, first == "200" {
                         pasting = []
@@ -220,6 +248,11 @@ enum TTY {
             default:
                 // One UTF-8 scalar.
                 let length = b < 0x80 ? 1 : b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
+                if b >= 0xC0, i + length > bytes.count {
+                    held = Array(bytes[i...])
+                    i = bytes.count
+                    continue
+                }
                 let end = min(i + length, bytes.count)
                 if let s = String(bytes: bytes[i..<end], encoding: .utf8), let c = s.first, !c.isASCII || c.isLetter
                     || c.isNumber || c.isPunctuation || c.isSymbol || c == " " {

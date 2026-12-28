@@ -99,6 +99,8 @@ class PlexAuthManager: ObservableObject {
     private let userThumbKey = "plexUserThumb"
     private let serverURLKey = "selectedServerURL"
     private let serverNameKey = "selectedServerName"
+    /// The selected server's machineIdentifier; a probe of the saved URL must answer with it.
+    private let serverMachineIDKey = "selectedServerMachineID"
     /// Sentinel set after a successful auth. Used to detect fresh installs —
     /// UserDefaults is wiped on app uninstall but Keychain persists, so if this
     /// flag is missing while the Keychain still has tokens, the Keychain data
@@ -199,6 +201,7 @@ class PlexAuthManager: ObservableObject {
         AppLog.plexAuth.info("Upgrading connection \(SensitiveDataRedactor.redact(url)) -> \(SensitiveDataRedactor.redact(best))")
         selectedServerURL = best
         userDefaults.set(best, forKey: serverURLKey)
+        userDefaults.set(server.machineIdentifier, forKey: serverMachineIDKey)
     }
 
     /// Migrate tokens from UserDefaults to Keychain (one-time, for existing users)
@@ -270,6 +273,7 @@ class PlexAuthManager: ObservableObject {
                 selectedServerURL = workingURL
                 userDefaults.set(selectedServerURL, forKey: serverURLKey)
                 userDefaults.set(server.name, forKey: serverNameKey)
+                userDefaults.set(server.machineIdentifier, forKey: serverMachineIDKey)
 
                 // For shared servers, use server-specific accessToken; for owned, use user's authToken
                 await adoptAccountServerToken(server.accessToken ?? authToken, serverChanged: serverChanged)
@@ -318,8 +322,8 @@ class PlexAuthManager: ObservableObject {
     /// - Remote: plex.direct URLs from the API
     /// - Relay: strictly last resort
     private func findBestConnection(for server: PlexDevice, reuseLastGood: Bool = true) async -> String? {
-        // For shared servers (not owned by user), use server-specific accessToken
-        let tokenToUse = server.accessToken
+        // Probes carry no token; a candidate counts only when it answers as this server.
+        let expectedID = server.machineIdentifier
 
         // FAST PATH — last-known-good URL, but only when it plausibly belongs
         // to THIS server (matching a connection's host:port or embedding the
@@ -327,7 +331,7 @@ class PlexAuthManager: ObservableObject {
         // flow against reusing another server's URL.
         if reuseLastGood, let lastGood = selectedServerURL, urlBelongs(lastGood, to: server) {
             AppLog.plexAuth.info("Trying last-known-good URL first: \(SensitiveDataRedactor.redact(lastGood))")
-            if await testConnection(lastGood, serverToken: tokenToUse) {
+            if await testConnection(lastGood, expecting: expectedID) != nil {
                 AppLog.plexAuth.info("Last-known-good works, skipping the probe ladder")
                 return lastGood
             }
@@ -352,12 +356,12 @@ class PlexAuthManager: ObservableObject {
         let directConnections = sortedConnections.filter { !$0.relay }
         for connection in directConnections {
             chains.append { [weak self] in
-                await self?.probePlayable(connection, tokenToUse: tokenToUse)
+                await self?.probePlayable(connection, expecting: expectedID)
             }
         }
         for connection in directConnections {
             chains.append { [weak self] in
-                await self?.probeRawHTTPS(connection, tokenToUse: tokenToUse)
+                await self?.probeRawHTTPS(connection, expecting: expectedID)
             }
         }
 
@@ -367,7 +371,7 @@ class PlexAuthManager: ObservableObject {
             chains.append { [weak self] in
                 guard let self else { return nil }
                 AppLog.plexAuth.info("Trying relay as fallback: \(SensitiveDataRedactor.redact(relayConnection.uri))")
-                if await self.testConnection(relayConnection.uri, serverToken: tokenToUse) {
+                if await self.testConnection(relayConnection.uri, expecting: expectedID) != nil {
                     return relayConnection.uri
                 }
                 return nil
@@ -416,8 +420,8 @@ class PlexAuthManager: ObservableObject {
     /// address when local, which works whenever Secure connections is
     /// Preferred. For an http connection, a plex.direct URL built from the
     /// hash in the server's certificate.
-    private func probePlayable(_ connection: PlexConnection, tokenToUse: String?) async -> String? {
-        if await testConnection(connection.uri, serverToken: tokenToUse) {
+    private func probePlayable(_ connection: PlexConnection, expecting expectedID: String?) async -> String? {
+        if await testConnection(connection.uri, expecting: expectedID) != nil {
             return connection.uri
         }
         AppLog.plexAuth.error("Connection failed: \(SensitiveDataRedactor.redact(connection.uri))")
@@ -427,11 +431,11 @@ class PlexAuthManager: ObservableObject {
             guard connection.local else { return nil }
             let rawHTTP = "http://\(host):\(connection.port)"
             AppLog.plexAuth.info("Trying raw-address fallback: \(SensitiveDataRedactor.redact(rawHTTP))")
-            return await testConnection(rawHTTP, serverToken: tokenToUse) ? rawHTTP : nil
+            return await testConnection(rawHTTP, expecting: expectedID) != nil ? rawHTTP : nil
         }
 
         let (_, certHash) = await testConnectionWithCertExtraction(
-            "https://\(host):\(connection.port)", serverToken: tokenToUse
+            "https://\(host):\(connection.port)"
         )
         guard let hash = certHash else { return nil }
         let plexDirectURI = buildPlexDirectURL(
@@ -439,7 +443,7 @@ class PlexAuthManager: ObservableObject {
             port: connection.port,
             subdomainHash: hash
         )
-        if await testConnection(plexDirectURI, serverToken: tokenToUse) {
+        if await testConnection(plexDirectURI, expecting: expectedID) != nil {
             return plexDirectURI
         }
         AppLog.plexAuth.error("plex.direct failed: \(SensitiveDataRedactor.redact(plexDirectURI))")
@@ -452,11 +456,11 @@ class PlexAuthManager: ObservableObject {
     /// plays nothing (GitHub #314). It exists for servers that require secure
     /// connections behind a router that blocks plex.direct, where browsing
     /// beats no connection at all.
-    private func probeRawHTTPS(_ connection: PlexConnection, tokenToUse: String?) async -> String? {
+    private func probeRawHTTPS(_ connection: PlexConnection, expecting expectedID: String?) async -> String? {
         let host = connection.IPv6 ? "[\(connection.address)]" : connection.address
         let rawHTTPS = "https://\(host):\(connection.port)"
         AppLog.plexAuth.info("Trying raw-address fallback: \(SensitiveDataRedactor.redact(rawHTTPS))")
-        return await testConnection(rawHTTPS, serverToken: tokenToUse) ? rawHTTPS : nil
+        return await testConnection(rawHTTPS, expecting: expectedID) != nil ? rawHTTPS : nil
     }
 
     /// Whether a persisted URL plausibly belongs to `server`: its host:port
@@ -545,41 +549,42 @@ class PlexAuthManager: ObservableObject {
         return !isIPLiteral
     }
 
-    /// Test if a connection URL is reachable
-    /// - Parameters:
-    ///   - urlString: The connection URL to test
-    ///   - serverToken: Server-specific access token (for shared servers), falls back to user's authToken
-    private func testConnection(_ urlString: String, serverToken: String? = nil) async -> Bool {
-        guard let token = serverToken ?? authToken,
-              let url = URL(string: "\(urlString)/identity") else {
-            return false
-        }
+    /// Probes `urlString/identity` WITHOUT a token and returns the server's
+    /// machineIdentifier, or nil when unreachable or (given `expectedID`) a
+    /// different server. PMS answers /identity unauthenticated, so the token
+    /// never reaches a host that has not proved which server it is.
+    private func testConnection(_ urlString: String, expecting expectedID: String?) async -> String? {
+        guard let url = URL(string: "\(urlString)/identity") else { return nil }
 
         do {
-            // Quick connectivity test with short timeout
             var request = URLRequest(url: url)
             request.timeoutInterval = 5.0
             request.addValue("application/json", forHTTPHeaderField: "Accept")
-            request.addValue(token, forHTTPHeaderField: "X-Plex-Token")
 
             let config = URLSessionConfiguration.default
             config.timeoutIntervalForRequest = 5.0
             config.timeoutIntervalForResource = 5.0
 
-            // Use a delegate that trusts self-signed certs for Plex
             let session = URLSession(configuration: config, delegate: PlexCertificateDelegate(), delegateQueue: nil)
             defer { session.invalidateAndCancel() }
 
-            let (_, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request)
 
-            if let httpResponse = response as? HTTPURLResponse {
-                let ok = (200...299).contains(httpResponse.statusCode)
-                return ok
+            guard let httpResponse = response as? HTTPURLResponse else { return nil }
+            guard (200...299).contains(httpResponse.statusCode) else {
+                return nil
             }
-            return false
+            guard let identity = Self.machineIdentifier(fromIdentity: data) else {
+                return nil
+            }
+            if let expectedID, identity != expectedID {
+                AppLog.plexAuth.error("A different server answered, skipping it")
+                return nil
+            }
+            return identity
         } catch {
             AppLog.plexAuth.error("Connection test error: \(error.localizedDescription)")
-            return false
+            return nil
         }
     }
 
@@ -594,19 +599,11 @@ class PlexAuthManager: ObservableObject {
     }
 
     /// Without plex.tv there is no connection list, so the saved plex.direct URL's own address
-    /// is the only candidate. The server root (not `/identity`, which answers anyone) must
-    /// accept the saved token, so a stranger now at that address is never adopted.
-    private func adoptLANAddressWithoutPlexTV(from currentURL: String) async -> Bool {
-        guard let lanURL = Self.lanFallbackURL(for: currentURL),
-              let token = selectedServerToken ?? authToken,
-              let url = URL(string: "\(lanURL)/") else { return false }
-        var request = URLRequest(url: url, timeoutInterval: 5)
-        request.addValue("application/json", forHTTPHeaderField: "Accept")
-        request.addValue(token, forHTTPHeaderField: "X-Plex-Token")
-        let session = URLSession(configuration: .ephemeral, delegate: PlexCertificateDelegate(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        guard let (_, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+    /// is the only candidate. It must answer as the saved server before it is sent the token.
+    private func adoptLANAddressWithoutPlexTV(from currentURL: String, expecting savedID: String?) async -> Bool {
+        guard let savedID, let lanURL = Self.lanFallbackURL(for: currentURL),
+              await testConnection(lanURL, expecting: savedID) != nil,
+              await serverAcceptsToken(selectedServerToken, at: lanURL) else { return false }
         AppLog.plexAuth.notice("plex.tv unreachable, using the server's LAN address")
         selectedServerURL = lanURL
         userDefaults.set(lanURL, forKey: serverURLKey)
@@ -616,11 +613,35 @@ class PlexAuthManager: ObservableObject {
         return true
     }
 
+    /// False only on an explicit 401/403 from a server already proven to be the right one.
+    func serverAcceptsToken(_ token: String?, at urlString: String) async -> Bool {
+        guard let token, let url = URL(string: "\(urlString)/") else { return true }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.setValue(token, forHTTPHeaderField: "X-Plex-Token")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (_, response) = try? await PlexCertificateDelegate.session.data(for: request),
+              let status = (response as? HTTPURLResponse)?.statusCode else { return true }
+        return status != 401 && status != 403
+    }
+
+    /// `MediaContainer.machineIdentifier` from an /identity body (JSON, or XML from older servers).
+    nonisolated static func machineIdentifier(fromIdentity data: Data) -> String? {
+        struct Identity: Decodable {
+            struct Container: Decodable { let machineIdentifier: String? }
+            let MediaContainer: Container
+        }
+        if let id = (try? JSONDecoder().decode(Identity.self, from: data))?.MediaContainer.machineIdentifier {
+            return id.isEmpty ? nil : id
+        }
+        guard let text = String(data: data, encoding: .utf8),
+              let range = text.range(of: #"machineIdentifier="([^"]+)""#, options: .regularExpression) else { return nil }
+        return String(text[range].dropFirst("machineIdentifier=\"".count).dropLast())
+    }
+
     /// Test connection and extract plex.direct hash from certificate if it fails
     /// Returns (success, extractedHash) where extractedHash is the plex.direct hash from the cert
-    private func testConnectionWithCertExtraction(_ urlString: String, serverToken: String? = nil) async -> (Bool, String?) {
-        guard let token = serverToken ?? authToken,
-              let url = URL(string: "\(urlString)/identity") else {
+    private func testConnectionWithCertExtraction(_ urlString: String) async -> (Bool, String?) {
+        guard let url = URL(string: "\(urlString)/identity") else {
             return (false, nil)
         }
 
@@ -628,7 +649,6 @@ class PlexAuthManager: ObservableObject {
             var request = URLRequest(url: url)
             request.timeoutInterval = 5.0
             request.addValue("application/json", forHTTPHeaderField: "Accept")
-            request.addValue(token, forHTTPHeaderField: "X-Plex-Token")
 
             let config = URLSessionConfiguration.default
             config.timeoutIntervalForRequest = 5.0
@@ -705,6 +725,7 @@ class PlexAuthManager: ObservableObject {
         userDefaults.removeObject(forKey: userThumbKey)
         userDefaults.removeObject(forKey: serverURLKey)
         userDefaults.removeObject(forKey: serverNameKey)
+        userDefaults.removeObject(forKey: serverMachineIDKey)
         userDefaults.removeObject(forKey: hasPersistedSessionKey)
 
         // Clear any legacy tokens that might still exist
@@ -887,7 +908,13 @@ class PlexAuthManager: ObservableObject {
         // Test current connection using the saved server token
         guard let currentURL = selectedServerURL else { return }
 
-        if await testConnection(currentURL, serverToken: selectedServerToken) {
+        let savedID = userDefaults.string(forKey: serverMachineIDKey)
+        // The probe carries no token, so ask once with it: a token the server stopped
+        // accepting is refreshed by the re-selection below.
+        if let identity = await testConnection(currentURL, expecting: savedID),
+           await serverAcceptsToken(selectedServerToken, at: currentURL) {
+            // Versions before 0.85 saved no ID; the URL they trusted names it.
+            if savedID == nil { userDefaults.set(identity, forKey: serverMachineIDKey) }
             isConnected = true
             connectionError = nil
 
@@ -931,6 +958,7 @@ class PlexAuthManager: ObservableObject {
                         selectedServerURL = workingURL
                         userDefaults.set(selectedServerURL, forKey: serverURLKey)
                         userDefaults.set(currentServer.name, forKey: serverNameKey)
+                        userDefaults.set(currentServer.machineIdentifier, forKey: serverMachineIDKey)
 
                         // Same server at a new address: a profile's own token still holds.
                         await adoptAccountServerToken(currentServer.accessToken ?? authToken, serverChanged: false)
@@ -942,7 +970,7 @@ class PlexAuthManager: ObservableObject {
                 }
             } catch {
                 AppLog.plexAuth.error("Failed to fetch servers for re-selection: \(SensitiveDataRedactor.redact("\(error)"))")
-                if await adoptLANAddressWithoutPlexTV(from: currentURL) { return }
+                if await adoptLANAddressWithoutPlexTV(from: currentURL, expecting: savedID) { return }
                 // Keep existing credentials - just mark as not connected
                 // User can still see cached content
             }
@@ -1100,7 +1128,7 @@ extension PlexAuthManager {
 // MARK: - Certificate Delegate for Connection Testing
 
 /// URLSession delegate that trusts self-signed certificates for Plex servers
-nonisolated final class PlexCertificateDelegate: NSObject, URLSessionDelegate {
+nonisolated final class PlexCertificateDelegate: NSObject, URLSessionTaskDelegate {
     /// For Plex server requests made outside `PlexNetworkManager`.
     static let session = URLSession(
         configuration: .default, delegate: PlexCertificateDelegate(), delegateQueue: nil)
@@ -1131,5 +1159,29 @@ nonisolated final class PlexCertificateDelegate: NSObject, URLSessionDelegate {
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+
+    /// A redirect keeps the Plex token only on the same host, and never from HTTPS to HTTP.
+    static func redirected(_ request: URLRequest, from source: URL?) -> URLRequest {
+        guard let target = request.url else { return request }
+        let sameHost = source?.host?.lowercased() == target.host?.lowercased()
+        let downgrade = source?.scheme == "https" && target.scheme != "https"
+        guard !sameHost || downgrade else { return request }
+        var request = request
+        request.setValue(nil, forHTTPHeaderField: "X-Plex-Token")
+        if var parts = URLComponents(url: target, resolvingAgainstBaseURL: false),
+           parts.queryItems?.contains(where: { $0.name == "X-Plex-Token" }) == true {
+            parts.queryItems?.removeAll { $0.name == "X-Plex-Token" }
+            if parts.queryItems?.isEmpty == true { parts.queryItems = nil }
+            request.url = parts.url
+        }
+        return request
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(Self.redirected(request, from: response.url))
     }
 }

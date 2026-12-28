@@ -287,19 +287,9 @@ actor PlexLiveTVProvider: LiveTVProvider {
         return newURL
     }
 
-    /// Resolve a playable URL. Plex live channels go THROUGH Plex, but as a
-    /// continuous HTTP MPEG-TS stream — not HLS:
-    ///   1. POST /livetv/dvrs/{dvr}/channels/{id}/tune → livetv session uuid
-    ///   2. GET /video/:/transcode/universal/start.ts?protocol=http&
-    ///      container=mpegts&directPlay=1&directStream=1&
-    ///      path=/livetv/sessions/{uuid}&…
-    /// directPlay=1 asks the server to pass the RAW tuner TS straight through;
-    /// directStream=1 is its own fallback (remux, no re-encode — the client
-    /// profile declares the raw broadcast codecs). "Continuous" refers to the
-    /// HTTP delivery, NOT scan type: the video inside may be interlaced, which
-    /// AetherEngine deinterlaces (bwdif) after demuxing client-side — along
-    /// with the odd subtitle tracks (DVB/teletext). HDHomeRun direct URLs pass
-    /// through untouched (raw TS → same engine path).
+    /// Resolves a playable URL: tune the channel, then ask for the raw session
+    /// playlist (the engine plays it), else a `start.m3u8` transcode for AVPlayer.
+    /// HDHomeRun direct URLs pass through untouched.
     func resolveStreamURL(for channel: UnifiedChannel) async throws -> URL? {
         guard let base = buildStreamURL(for: channel) else { return nil }
 
@@ -387,8 +377,7 @@ actor PlexLiveTVProvider: LiveTVProvider {
         return PlexLiveTVChannel.finalizedLiveURL(dp)
     }
 
-    /// Consensus leg: start.m3u8 on the tuned session path, same query
-    /// set as the decision so PMS links them to one session.
+    /// Fallback leg: a start.m3u8 transcode of the tuned session, for AVPlayer.
     private func startURL(tune: PlexLiveTVTuneResult, transcodeSessionId: String) -> URL? {
         guard var start = URLComponents(string: "\(serverURL)/video/:/transcode/universal/start.m3u8") else {
             return nil

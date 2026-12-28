@@ -166,6 +166,21 @@ enum CLIAsk {
         return try await keywordSearch(text, action: request.action, connection: connection, section: section)
     }
 
+    /// The request asks for music after the playing track: "play kid a next", "queue
+    /// this album next", "play next kid a" (only when it was read as queueing).
+    static func saysNext(_ text: String, action: AskAction) -> Bool {
+        let words = normalized(text).split(separator: " ")
+        guard words.count > 2, words.contains("next") else { return false }
+        return action == .queue || words.last == "next" && ["play", "queue", "add", "put"].contains(words[0])
+    }
+
+    /// "next" is in the name of what was found ("play who's next"), so it says nothing about when.
+    static func isNamedNext(_ tracks: [PlexMetadata]) -> Bool {
+        guard let first = tracks.first else { return false }
+        let names = [tracks.count == 1 ? first.title : nil, first.parentTitle, first.grandparentTitle]
+        return names.contains { normalized($0 ?? "").split(separator: " ").contains("next") }
+    }
+
     private static func instructions(genres: [String], moods: [String]) -> String {
         let year = Calendar.current.component(.year, from: .now)
         return """
