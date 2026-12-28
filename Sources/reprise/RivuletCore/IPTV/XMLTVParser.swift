@@ -176,10 +176,16 @@ private nonisolated final class XMLTVInternalParser: NSObject, XMLParserDelegate
         parser.delegate = self
 
         if !parser.parse() {
-            if let error = parseError {
-                throw error
+            // A feed cut off at an element boundary (or with junk after </tv>), or one tag whose
+            // attributes lost a space: everything before the break parsed, so keep it.
+            let endedEarly = (parseError as NSError?).map {
+                $0.domain == XMLParser.errorDomain
+                    && [XMLParser.ErrorCode.prematureDocumentEndError.rawValue,
+                        XMLParser.ErrorCode.spaceRequiredError.rawValue].contains($0.code)
+            } ?? false
+            guard endedEarly, !(channels.isEmpty && programs.isEmpty) else {
+                throw parseError ?? XMLTVParseError.parseFailed
             }
-            throw XMLTVParseError.parseFailed
         }
 
         return XMLTVParser.ParseResult(channels: channels, programs: programs)

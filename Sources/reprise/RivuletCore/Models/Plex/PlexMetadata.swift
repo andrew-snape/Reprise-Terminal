@@ -345,7 +345,8 @@ nonisolated struct PlexMetadata: Codable, Identifiable, Hashable, Sendable {
     var index: Int?               // Episode number in season
     var leafCount: Int?           // Total episodes (for shows/seasons)
     var viewedLeafCount: Int?     // Watched episodes
-    var childCount: Int?          // Number of seasons (for shows)
+    /// A show's seasons or a collection's items. Older servers send a collection's as a string.
+    var childCount: PlexNumber?
 
     // MARK: - Watch Status
     var viewCount: Int?
@@ -525,7 +526,7 @@ nonisolated struct PlexMetadata: Codable, Identifiable, Hashable, Sendable {
         self.index = index
         self.leafCount = leafCount
         self.viewedLeafCount = viewedLeafCount
-        self.childCount = childCount
+        self.childCount = childCount.map { PlexNumber(Double($0)) }
         self.viewCount = viewCount
         self.viewOffset = viewOffset
         self.lastViewedAt = lastViewedAt

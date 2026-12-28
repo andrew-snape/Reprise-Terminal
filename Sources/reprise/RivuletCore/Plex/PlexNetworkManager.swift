@@ -429,6 +429,12 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
         return item
     }
 
+    /// The server gave no answer in time, or a server error, rather than a refusal.
+    private static func fileCheckStalled(_ error: Error) -> Bool {
+        if case PlexAPIError.httpError(let status, _) = error { return status >= 500 }
+        return (error as? URLError)?.code == .timedOut
+    }
+
     /// Get full metadata including cast, crew, and extras
     func getFullMetadata(
         serverURL: String,
@@ -449,19 +455,26 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
             // Watchlist and Common Sense both key on the external tmdb:// guid,
             // and the Guid array is the only place a Plex-agent item carries one.
             URLQueryItem(name: "includeGuids", value: "1"),
-            URLQueryItem(name: "includeReviews", value: "1"),
-            // Without it a version whose file was deleted looks playable.
-            URLQueryItem(name: "checkFiles", value: "1")
+            URLQueryItem(name: "includeReviews", value: "1")
         ]
-
+        guard let uncheckedURL = components.url else {
+            throw PlexAPIError.invalidURL
+        }
+        // Without it a version whose file was deleted looks playable.
+        components.queryItems?.append(URLQueryItem(name: "checkFiles", value: "1"))
         guard let url = components.url else {
             throw PlexAPIError.invalidURL
         }
 
-        let container: PlexMediaContainerWrapper = try await request(
-            url,
-            headers: plexHeaders(authToken: authToken)
-        )
+        // `checkFiles` waits on the disk, so a sleeping drive would hold the whole answer:
+        // past 10 s the read goes without it.
+        let headers = plexHeaders(authToken: authToken)
+        let container: PlexMediaContainerWrapper
+        do {
+            container = try await request(url, headers: headers, timeout: 10)
+        } catch where Self.fileCheckStalled(error) {
+            container = try await request(uncheckedURL, headers: headers)
+        }
 
         guard var item = container.MediaContainer.Metadata?.first else {
             throw PlexAPIError.notFound
@@ -1724,12 +1737,9 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
             URLQueryItem(name: "container", value: "mp4"),
             URLQueryItem(name: "segmentFormat", value: "mp4"),
             URLQueryItem(name: "segmentContainer", value: "mp4"),  // Force CMAF/fMP4 segments (required for DV on tvOS)
-            // directPlay=1 tells server we CAN direct play mp4/mov - without this, server may transcode instead of remux.
-            // forceVideoTranscode flips it to 0 so the server actually transcodes (e.g., MPEG-2 / VC-1 source where
-            // direct-play would hand back the raw file and the local decoder would fail).
-            URLQueryItem(name: "directPlay", value: effectiveForceTranscode ? "0" : "1"),
-            // For MKV+DV, we must force video transcoding (not just remux) to get Apple-compatible codec tags (dvh1/hvc1)
-            // MKV files typically use dvhe/hev1 which the tvOS decoder path does not accept here
+            // Never 1: PMS then decides on direct play and refuses this session with 400 (measured on 1.43.5).
+            // directStream=1 copies the video, Dolby Vision included; forceVideoTranscode turns that off too.
+            URLQueryItem(name: "directPlay", value: "0"),
             URLQueryItem(name: "directStream", value: effectiveForceTranscode ? "0" : "1"),
             // directStreamAudio controls whether Plex passes through compatible audio or transcodes it
             // When allowAudioDirectStream=false (e.g., AirPlay/HomePod with multichannel AAC), force transcode
@@ -3064,7 +3074,7 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
 
 // MARK: - URLSessionDelegate (SSL Certificate Handling)
 
-extension PlexNetworkManager: URLSessionDelegate {
+extension PlexNetworkManager: URLSessionTaskDelegate {
     /// Handle SSL certificate challenges for self-signed certificates
     nonisolated func urlSession(
         _ session: URLSession,
@@ -3084,6 +3094,13 @@ extension PlexNetworkManager: URLSessionDelegate {
             // Use default handling for other hosts (like plex.tv)
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(PlexCertificateDelegate.redirected(request, from: response.url))
     }
 }
 
